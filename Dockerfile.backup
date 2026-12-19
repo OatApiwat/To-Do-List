@@ -1,0 +1,11 @@
+# Backup sidecar: pg_dump on a schedule, same file format as scripts/backup.ps1 (todolist-<date>.dump [+ -files.zip]).
+# Uses the same PostgreSQL major version as the db service — keep the two "18-alpine" tags in sync.
+FROM postgres:18-alpine
+# See Dockerfile header — trust the corporate MITM CA before apk hits HTTPS.
+COPY docker/certs/corporate-ca-bundle.crt /usr/local/share/ca-certificates/corporate-ca-bundle.crt
+RUN cat /usr/local/share/ca-certificates/corporate-ca-bundle.crt >> /etc/ssl/certs/ca-certificates.crt \
+    && apk add --no-cache zip unzip
+COPY scripts/docker/backup-loop.sh scripts/docker/restore.sh /scripts/
+# chmod: the build context comes from Windows, so exec bits from the source tree are lost.
+RUN chmod +x /scripts/*.sh
+ENTRYPOINT ["/bin/sh", "/scripts/backup-loop.sh"]

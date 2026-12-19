@@ -1,0 +1,100 @@
+# Project Gantt (ToDoList) — stack: database + app.
+# 1) copy .env.docker.example to .env and set JWT_SECRET
+# 2) docker compose up -d --build
+# 3) load data:  docker compose run --rm --no-deps --entrypoint /scripts/restore.sh backup /backups/<file>.dump
+#
+# Optional profiles (services stay defined but are NOT started by default):
+#   setup   → one-shot prisma migrate + seed for a brand-new empty DB (skip when you restore from .dump)
+#   backup  → sidecar that runs pg_dump on a schedule into ./backups
+name: todolist
+
+services:
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-todo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-todo}
+      POSTGRES_DB: ${POSTGRES_DB:-todolist}
+      TZ: ${APP_TIMEZONE:-Asia/Bangkok}
+    ports:
+      # reachable from the host only (pgAdmin...); remove this block to hide the port completely
+      - "127.0.0.1:${DB_PORT:-5432}:5432"
+    volumes:
+      # PG 18+ images expect one mount at /var/lib/postgresql (data lives in a version subdir).
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # One-shot (opt-in via --profile setup): applies pending prisma migrations and creates the default
+  # admin on a brand-new empty database. Uses the "build" target (has prisma CLI + tsx), then exits.
+  # Skip this if you restore from a .dump (the dump already contains the schema).
+  migrate:
+    profiles: ["setup"]
+    build:
+      context: .
+      target: build
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-todo}:${POSTGRES_PASSWORD:-todo}@db:5432/${POSTGRES_DB:-todolist}?schema=public
+    command: ["sh", "-c", "npx prisma migrate deploy --schema server/prisma/schema.prisma && npm run db:seed -w server"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # The Express API; also serves the built client, so the whole app is on this one port.
+  app:
+    build:
+      context: .
+      target: runner
+    restart: unless-stopped
+    init: true
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-todo}:${POSTGRES_PASSWORD:-todo}@db:5432/${POSTGRES_DB:-todolist}?schema=public
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (32+ random characters) in the .env file first}
+      PORT: "4000"
+      CLIENT_ORIGIN: ${CLIENT_ORIGIN:-http://localhost:4000}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Asia/Bangkok}
+      UPLOAD_DIR: /app/data/uploads
+      TZ: ${APP_TIMEZONE:-Asia/Bangkok}
+    ports:
+      - "${APP_PORT:-4000}:4000"
+    volumes:
+      - uploads:/app/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Optional sidecar (opt-in via --profile backup): saves todolist-<date>.dump (+ -files.zip with the
+  # task attachments) into ./backups every BACKUP_INTERVAL_SECONDS (default daily) and prunes copies
+  # older than BACKUP_RETENTION_DAYS. Files are compatible with restore.bat on Windows and restore.sh.
+  backup:
+    profiles: ["backup"]
+    build:
+      context: .
+      dockerfile: Dockerfile.backup
+    restart: unless-stopped
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGUSER: ${POSTGRES_USER:-todo}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-todo}
+      PGDATABASE: ${POSTGRES_DB:-todolist}
+      UPLOADS_DIR: /app/data/uploads
+      TZ: ${APP_TIMEZONE:-Asia/Bangkok}
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./backups:/backups
+      - uploads:/app/data/uploads
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  uploads:

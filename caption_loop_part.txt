@@ -1,0 +1,48 @@
+const wordsCache = JSON.parse(fs.readFileSync(path.resolve('video/hyperframes-tutorial/caption_words.json'), 'utf8'));
+for (let li = 0; li < LINES_A.length; li++) {
+  const vid = LINES_A[li].id;
+  const tw = timings[vid];
+  if (!tw || !tw.words || !tw.words.length) continue;
+  const kw = wordsCache[vid]; // [{w, s, e}] — script words with aligned times
+  if (!kw || !kw.length) continue;
+  const t0 = voiceStart[vid];
+  const base = tw.words[0].s; // ASR clock offset
+  const scale = voiceDur[vid] / (tw.words[tw.words.length - 1].e - base);
+  // pack words into display rows of <= ~18 chars (<=3 rows)
+  const rows = [];
+  let row = [];
+  let rowChars = 0;
+  for (const c of kw) {
+    if (row.length && rowChars + c.w.length > 18) { rows.push(row); row = []; rowChars = 0; }
+    row.push(c); rowChars += c.w.length + 1;
+  }
+  if (row.length) rows.push(row);
+  while (rows.length > 3) {
+    let bi = 0, bs = Infinity;
+    for (let k = 0; k < rows.length - 1; k++) {
+      const sz = rows[k].length + rows[k + 1].length;
+      if (sz < bs) { bs = sz; bi = k; }
+    }
+    rows.splice(bi, 2, rows[bi].concat(rows[bi + 1]));
+  }
+  const starts = rows.map((r) => t0 + (r[0].s - base) * scale + 0.1);
+  for (let k = 1; k < starts.length; k++) starts[k] = Math.max(starts[k], starts[k - 1] + 0.6); // rows strictly sequential
+  const lineEnd = t0 + voiceDur[vid];
+  const nextStart = li + 1 < LINES_A.length ? LINES_A[li + 1].at : null;
+  const hardEnd = nextStart ? nextStart - 0.15 : lineEnd + 0.9;
+  rows.forEach((r, k) => {
+    const winStart = Math.min(starts[k], hardEnd - 0.6);
+    let winEnd = k === rows.length - 1 ? Math.min(lineEnd + 0.9, hardEnd) : Math.max(starts[k + 1], winStart + 0.6);
+    winEnd = Math.min(winEnd, hardEnd);
+    const d = Math.max(0.6, +(winEnd - winStart).toFixed(2)) - 0.015;
+    const spans = r.map((c) => {
+      const cs = Math.max(0, Math.min(d, (c.s - base) * scale + 0.1 - (winStart - t0)));
+      return '<span class="kw" style="visibility:inherit" data-at="' + cs.toFixed(2) + '">' + c.w + '</span>';
+    }).join(' ');
+    capClips += '    <div id="cap-' + vid + '-' + k + '" class="clip" data-start="' + winStart.toFixed(2) + '" data-duration="' + d + '" data-track-index="0"\n' +
+      '      style="position:absolute;left:160px;right:160px;bottom:64px;text-align:center">\n' +
+      '      <span style="display:inline-block;background:rgba(15,23,42,.85);color:#fff;font-size:40px;font-weight:500;line-height:1.4;padding:12px 34px;border-radius:14px">' + spans + '</span>\n' +
+      '    </div>\n';
+    capIdx++;
+  });
+}

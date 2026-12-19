@@ -1,0 +1,331 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  ADMIN
+  PM
+  USER
+  /// Read-only: sees every project, changes nothing.
+  EXECUTIVE
+}
+
+enum ProjectStatus {
+  ACTIVE
+  ON_HOLD
+  DONE
+  ARCHIVED
+}
+
+enum TaskStatus {
+  NOT_STARTED
+  IN_PROGRESS
+  DONE
+  /// The work will not be delivered. The task stays on the plan (it is not deleted) but no longer counts in progress.
+  CANCELLED
+}
+
+model User {
+  id                 Int                 @id @default(autoincrement())
+  username           String              @unique @db.VarChar(50)
+  passwordHash       String              @map("password_hash")
+  displayName        String?             @map("display_name") @db.VarChar(100)
+  role               Role                @default(USER)
+  mustChangePassword Boolean             @default(false) @map("must_change_password")
+  isActive           Boolean             @default(true) @map("is_active")
+  /// Bumped by "sign out everywhere": tokens carrying an older number stop working.
+  sessionVersion     Int                 @default(0) @map("session_version")
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime            @updatedAt @map("updated_at") @db.Timestamptz
+  pic                Pic?
+  ownedProjects      Project[]
+  managedProjects    ProjectManager[]
+  routines           Routine[]
+  routineCompletions RoutineCompletion[]
+  planChanges        TaskPlanChange[]
+  cancelledTasks     Task[]              @relation("TaskCancelledBy")
+  attachments        TaskAttachment[]    @relation("TaskAttachmentUploader")
+  savedBaselines     TaskBaseline[]
+
+  @@map("users")
+}
+
+model Department {
+  id       Int             @id @default(autoincrement())
+  name     String          @unique @db.VarChar(100)
+  code     String?         @db.VarChar(20)
+  isActive Boolean         @default(true) @map("is_active")
+  pics     PicDepartment[]
+
+  @@map("departments")
+}
+
+model Pic {
+  id          Int               @id @default(autoincrement())
+  name        String            @db.VarChar(100)
+  email       String?           @db.VarChar(150)
+  userId      Int?              @unique @map("user_id")
+  user        User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  isActive    Boolean           @default(true) @map("is_active")
+  departments PicDepartment[]
+  projects    ProjectAssignee[]
+  tasks       TaskAssignee[]
+  routines    RoutineAssignee[]
+
+  @@map("pics")
+}
+
+model PicDepartment {
+  picId        Int        @map("pic_id")
+  departmentId Int        @map("department_id")
+  pic          Pic        @relation(fields: [picId], references: [id], onDelete: Cascade)
+  department   Department @relation(fields: [departmentId], references: [id], onDelete: Restrict)
+
+  @@id([picId, departmentId])
+  @@map("pic_departments")
+}
+
+model Project {
+  id              Int               @id @default(autoincrement())
+  name            String            @db.VarChar(200)
+  description     String?
+  ownerId         Int               @map("owner_id")
+  owner           User              @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  status          ProjectStatus     @default(ACTIVE)
+  excludeWeekends Boolean           @default(true) @map("exclude_weekends")
+  /// When a project-wide baseline was last saved (bulk snapshot of every task); null = none yet.
+  /// Per-task baselines are stored individually in task_baselines; this column stays as a
+  /// quick "has any baseline been set here?" marker for the workspace header.
+  baselineAt      DateTime?         @map("baseline_at") @db.Timestamptz
+  createdAt       DateTime          @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime          @updatedAt @map("updated_at") @db.Timestamptz
+  assignees       ProjectAssignee[]
+  managers        ProjectManager[]
+  tasks           Task[]
+
+  @@map("projects")
+}
+
+/// Co-managers: users who can manage the project like its owner (except transferring or deleting it).
+model ProjectManager {
+  projectId Int     @map("project_id")
+  userId    Int     @map("user_id")
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  user      User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([projectId, userId])
+  @@index([userId])
+  @@map("project_managers")
+}
+
+model ProjectAssignee {
+  projectId Int     @map("project_id")
+  picId     Int     @map("pic_id")
+  project   Project @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  pic       Pic     @relation(fields: [picId], references: [id], onDelete: Restrict)
+
+  @@id([projectId, picId])
+  @@map("project_assignees")
+}
+
+model Task {
+  id            Int              @id @default(autoincrement())
+  projectId     Int              @map("project_id")
+  project       Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  parentId      Int?             @map("parent_id")
+  parent        Task?            @relation("TaskTree", fields: [parentId], references: [id], onDelete: Cascade)
+  children      Task[]           @relation("TaskTree")
+  sortOrder     Int              @map("sort_order")
+  name          String           @db.VarChar(300)
+  planStart     DateTime         @map("plan_start") @db.Date
+  planEnd       DateTime         @map("plan_end") @db.Date
+  actualStart   DateTime?        @map("actual_start") @db.Date
+  actualEnd     DateTime?        @map("actual_end") @db.Date
+  /// Plan dates of the task's current active baseline (latest row in task_baselines).
+  /// Kept here so slip calc does not need to join; null = no baseline yet.
+  baselineStart DateTime?        @map("baseline_start") @db.Date
+  baselineEnd   DateTime?        @map("baseline_end") @db.Date
+  progress      Int              @default(0) @db.SmallInt
+  status        TaskStatus       @default(NOT_STARTED)
+  completedAt   DateTime?        @map("completed_at") @db.Timestamptz
+  /// Set when someone cancelled this task (or one of its parents) because it cannot be delivered.
+  cancelledAt   DateTime?        @map("cancelled_at") @db.Timestamptz
+  cancelReason  String?          @map("cancel_reason") @db.VarChar(500)
+  cancelledById Int?             @map("cancelled_by_id")
+  cancelledBy   User?            @relation("TaskCancelledBy", fields: [cancelledById], references: [id], onDelete: SetNull)
+  /// Free-text note shown in the Remark column and in reports.
+  remark        String?          @db.VarChar(1000)
+  createdAt     DateTime         @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt     DateTime         @updatedAt @map("updated_at") @db.Timestamptz
+  assignees     TaskAssignee[]
+  planChanges   TaskPlanChange[]
+  attachments   TaskAttachment[]
+  baselines     TaskBaseline[]
+
+  @@index([projectId, parentId, sortOrder])
+  @@index([planStart, planEnd])
+  @@map("tasks")
+}
+
+/// One snapshot of a task's plan, taken on demand. The latest non-deleted row is the
+/// "active" baseline (its dates are mirrored onto tasks.baseline_start / _end for slip calc).
+/// Soft delete keeps history even if a version is removed.
+model TaskBaseline {
+  id        Int       @id @default(autoincrement())
+  taskId    Int       @map("task_id")
+  task      Task      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  /// 1, 2, 3… within a task. Never re-used, even after a delete.
+  version   Int
+  planStart DateTime  @map("plan_start") @db.Date
+  planEnd   DateTime  @map("plan_end") @db.Date
+  /// Optional user-friendly tag ("Initial", "After scope change") shown next to the version.
+  label     String?   @db.VarChar(100)
+  /// Free-text reason for adding a new baseline version.
+  note      String?   @db.VarChar(500)
+  savedById Int?      @map("saved_by_id")
+  savedBy   User?     @relation(fields: [savedById], references: [id], onDelete: SetNull)
+  savedAt   DateTime  @default(now()) @map("saved_at") @db.Timestamptz
+  /// Soft delete: set instead of removing so slip recalc can fall back to the previous row.
+  deletedAt DateTime? @map("deleted_at") @db.Timestamptz
+
+  @@unique([taskId, version])
+  @@index([taskId, savedAt])
+  @@map("task_baselines")
+}
+
+/// A file attached to a task (shown with its remark). The file itself is in the server's uploads folder.
+model TaskAttachment {
+  id           Int      @id @default(autoincrement())
+  taskId       Int      @map("task_id")
+  task         Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  /// Name as uploaded, shown and used for downloads.
+  fileName     String   @map("file_name") @db.VarChar(255)
+  /// Random name of the file in the uploads folder.
+  storedName   String   @unique @map("stored_name") @db.VarChar(100)
+  mimeType     String   @map("mime_type") @db.VarChar(150)
+  size         Int
+  uploadedById Int?     @map("uploaded_by_id")
+  uploadedBy   User?    @relation("TaskAttachmentUploader", fields: [uploadedById], references: [id], onDelete: SetNull)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([taskId])
+  @@map("task_attachments")
+}
+
+/// One row per change of a task's plan dates, with who did it and why.
+model TaskPlanChange {
+  id        Int      @id @default(autoincrement())
+  taskId    Int      @map("task_id")
+  task      Task     @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  userId    Int?     @map("user_id")
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  oldStart  DateTime @map("old_start") @db.Date
+  oldEnd    DateTime @map("old_end") @db.Date
+  newStart  DateTime @map("new_start") @db.Date
+  newEnd    DateTime @map("new_end") @db.Date
+  reason    String?  @db.VarChar(500)
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([taskId, createdAt])
+  @@map("task_plan_changes")
+}
+
+model TaskAssignee {
+  taskId Int  @map("task_id")
+  picId  Int  @map("pic_id")
+  task   Task @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  pic    Pic  @relation(fields: [picId], references: [id], onDelete: Restrict)
+
+  @@id([taskId, picId])
+  @@map("task_assignees")
+}
+
+enum HolidayRepeat {
+  NONE
+  WEEKLY
+  YEARLY
+}
+
+model Holiday {
+  id          Int           @id @default(autoincrement())
+  date        DateTime      @unique @db.Date
+  name        String?       @db.VarChar(100)
+  /// WEEKLY repeats on the same weekday, YEARLY on the same day and month, from `date` until `repeatUntil` (open-ended when null).
+  repeat      HolidayRepeat @default(NONE)
+  repeatUntil DateTime?     @map("repeat_until") @db.Date
+
+  @@map("holidays")
+}
+
+/// App-wide settings as key/value pairs (e.g. allowRegistration).
+model AppSetting {
+  key   String @id @db.VarChar(50)
+  value Json
+
+  @@map("app_settings")
+}
+
+enum RoutineFrequency {
+  DAILY
+  WEEKLY
+  MONTHLY
+}
+
+/// Recurring work outside projects (e.g. a weekly report). Due dates are computed from the rule, not stored.
+model Routine {
+  id           Int                 @id @default(autoincrement())
+  name         String              @db.VarChar(200)
+  description  String?
+  frequency    RoutineFrequency
+  /// Every N days / weeks / months (quarterly = MONTHLY with interval 3).
+  interval     Int                 @default(1) @db.SmallInt
+  /// WEEKLY: weekdays (0 = Sunday … 6 = Saturday).
+  weekdays     Int[]               @default([])
+  /// MONTHLY: day of the month (1-31, clamped to short months); 0 = last day.
+  monthDay     Int?                @map("month_day") @db.SmallInt
+  /// DAILY: skip weekends/holidays. WEEKLY/MONTHLY: a date on a weekend/holiday moves to the previous working day.
+  workdaysOnly Boolean             @default(true) @map("workdays_only")
+  startDate    DateTime            @map("start_date") @db.Date
+  endDate      DateTime?           @map("end_date") @db.Date
+  isActive     Boolean             @default(true) @map("is_active")
+  ownerId      Int                 @map("owner_id")
+  owner        User                @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  createdAt    DateTime            @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt    DateTime            @updatedAt @map("updated_at") @db.Timestamptz
+  assignees    RoutineAssignee[]
+  completions  RoutineCompletion[]
+
+  @@index([ownerId])
+  @@map("routines")
+}
+
+model RoutineAssignee {
+  routineId Int     @map("routine_id")
+  picId     Int     @map("pic_id")
+  routine   Routine @relation(fields: [routineId], references: [id], onDelete: Cascade)
+  pic       Pic     @relation(fields: [picId], references: [id], onDelete: Cascade)
+
+  @@id([routineId, picId])
+  @@index([picId])
+  @@map("routine_assignees")
+}
+
+/// One row per due date that was done.
+model RoutineCompletion {
+  id          Int      @id @default(autoincrement())
+  routineId   Int      @map("routine_id")
+  routine     Routine  @relation(fields: [routineId], references: [id], onDelete: Cascade)
+  dueDate     DateTime @map("due_date") @db.Date
+  completedAt DateTime @default(now()) @map("completed_at") @db.Timestamptz
+  userId      Int?     @map("user_id")
+  user        User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  note        String?  @db.VarChar(500)
+
+  @@unique([routineId, dueDate])
+  @@map("routine_completions")
+}
